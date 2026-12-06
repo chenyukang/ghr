@@ -15,11 +15,17 @@ concurrency:
   group: pages
   cancel-in-progress: false
 
+env:
+  # Include the run attempt so that re-running a failed deploy does not leave a
+  # second artifact named "github-pages" behind, which makes deploy-pages fail
+  # with "Multiple artifacts named github-pages were unexpectedly found".
+  PAGES_ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
+
 jobs:
   deploy:
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment-retry-1.outputs.page_url || steps.deployment-retry-2.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -32,7 +38,43 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: docs
+          name: ${{ env.PAGES_ARTIFACT_NAME }}
 
+      # The Pages backend occasionally answers a deployment with the opaque
+      # "Deployment failed, try again later." instead of deploying the artifact.
+      # Retry the same artifact a couple of times before failing the workflow.
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}
+        continue-on-error: true
+
+      - name: Wait before retrying deployment
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+
+      - name: Deploy to GitHub Pages (retry 1)
+        id: deployment-retry-1
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}
+        continue-on-error: true
+
+      - name: Wait before final retry
+        if: steps.deployment.outcome == 'failure' && steps.deployment-retry-1.outcome == 'failure'
+        run: sleep 60
+
+      - name: Deploy to GitHub Pages (retry 2)
+        id: deployment-retry-2
+        if: steps.deployment.outcome == 'failure' && steps.deployment-retry-1.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}
+
+      - name: Summarize deployment
+        shell: bash
+        run: |
+          url='${{ steps.deployment.outputs.page_url || steps.deployment-retry-1.outputs.page_url || steps.deployment-retry-2.outputs.page_url }}'
+          echo "Deployed \`${GITHUB_SHA::7}\` to ${url}" >> "$GITHUB_STEP_SUMMARY"
